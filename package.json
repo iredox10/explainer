@@ -6,11 +6,13 @@
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
-    "astro": "astro"
+    "start": "node ./dist/server/entry.mjs",
+    "astro": "astro",
+    "setup:appwrite": "bun scripts/setup-appwrite.js"
   },
   "dependencies": {
     "@astrojs/check": "^0.9.6",
-    "@astrojs/netlify": "^6.6.3",
+    "@astrojs/node": "^9",
     "@astrojs/react": "^4.4.2",
     "@astrojs/rss": "^4.0.15",
     "@astrojs/sitemap": "^3.7.0",
@@ -18,6 +20,7 @@
     "@fontsource/inter": "^5.2.8",
     "@fontsource/playfair-display": "^5.2.8",
     "@tailwindcss/aspect-ratio": "^0.4.2",
+    "appwrite": "^21.5.0",
     "astro": "^5.16.0",
     "autoprefixer": "^10.4.23",
     "d3-geo": "^3.1.1",

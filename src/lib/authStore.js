@@ -1,9 +1,11 @@
 import {
-    apiFetch,
-    clearAuthToken,
-    getAuthToken,
-    setAuthToken,
-} from './api';
+    account,
+    databases,
+    DB_ID,
+    COLLECTIONS,
+    Query,
+} from './appwrite';
+import { normalizeProfileDoc } from './story-utils';
 
 export const ROLES = {
     ADMIN: 'superadmin',
@@ -21,37 +23,56 @@ function storeUser(user) {
 }
 
 function forceSignOut(redirectTo = '/admin/login?error=suspended') {
-    clearAuthToken();
     storeUser(null);
     if (typeof window !== 'undefined') window.location.href = redirectTo;
 }
 
+async function getProfileForUser(userId) {
+    const response = await databases.listDocuments(DB_ID, COLLECTIONS.PROFILES, [
+        Query.equal('userId', userId),
+        Query.limit(1),
+    ]);
+    const doc = response.documents?.[0];
+    return doc ? normalizeProfileDoc(doc) : null;
+}
+
 export const fetchSyncUser = async () => {
     if (typeof window === 'undefined') return null;
-    if (!getAuthToken()) {
+
+    let authUser;
+    try {
+        authUser = await account.get();
+    } catch (error) {
+        storeUser(null);
+        return null;
+    }
+    if (!authUser) {
         storeUser(null);
         return null;
     }
 
     try {
-        const payload = await apiFetch('/api/auth/me');
-        const user = payload?.user;
-        if (!user) {
-            clearAuthToken();
+        const profile = await getProfileForUser(authUser.$id);
+        if (!profile) {
             storeUser(null);
             return null;
         }
 
         const sessionUser = {
-            id: user.id,
-            name: user.name,
-            role: user.role,
-            email: user.email,
-            status: user.status,
-            categories: user.categories || [],
+            id: authUser.$id,
+            name: profile.name || authUser.name,
+            role: profile.role,
+            email: profile.email || authUser.email,
+            status: profile.status,
+            categories: profile.categories || [],
         };
 
         if (sessionUser.status === 'suspended') {
+            try {
+                await account.deleteSession('current');
+            } catch (error) {
+                // ignore — the local session is cleared either way
+            }
             forceSignOut();
             return null;
         }
@@ -59,45 +80,29 @@ export const fetchSyncUser = async () => {
         storeUser(sessionUser);
         return sessionUser;
     } catch (error) {
-        if (error.status === 401 || error.status === 403) {
-            clearAuthToken();
-            storeUser(null);
-        }
+        console.error('Error loading user profile:', error);
         return null;
     }
 };
 
 if (typeof window !== 'undefined') {
     setInterval(async () => {
-        if (!getCurrentUser() || !getAuthToken()) return;
+        if (!getCurrentUser()) return;
         try {
-            const payload = await apiFetch('/api/auth/me');
-            if (payload?.user?.status === 'suspended') {
+            const authUser = await account.get();
+            const profile = await getProfileForUser(authUser.$id);
+            if (!profile || profile.status === 'suspended') {
                 forceSignOut();
             }
         } catch (error) {
-            if (error.status === 401 || error.status === 403) {
-                forceSignOut('/admin/login');
-            }
+            forceSignOut('/admin/login');
         }
     }, SUSPENSION_POLL_MS);
 }
 
 export const loginWithEmail = async (email, password) => {
     try {
-        const { data, response } = await apiFetch('/api/auth/sign-in/email', {
-            method: 'POST',
-            auth: false,
-            body: { email, password },
-            returnResponse: true,
-        });
-
-        const token = response.headers.get('set-auth-token') || data?.token;
-        if (!token) {
-            throw new Error('Authentication succeeded but no session token was returned.');
-        }
-
-        setAuthToken(token);
+        await account.createEmailPasswordSession(email, password);
         return await fetchSyncUser();
     } catch (error) {
         console.error('Login error:', error);
@@ -107,11 +112,16 @@ export const loginWithEmail = async (email, password) => {
 
 export const acceptInvite = async (token, password, name) => {
     try {
-        return await apiFetch('/api/auth/accept-invite', {
+        const response = await fetch('/api/admin/accept-invite', {
             method: 'POST',
-            auth: false,
-            body: { token, password, name },
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token, password, name }),
         });
+        const payload = await response.json().catch(() => null);
+        if (!response.ok) {
+            throw new Error(payload?.message || payload?.error || 'Failed to accept invitation');
+        }
+        return payload;
     } catch (error) {
         console.error('Invite acceptance error:', error);
         throw error;
@@ -120,28 +130,19 @@ export const acceptInvite = async (token, password, name) => {
 
 export const requestPasswordReset = async (email) => {
     try {
-        return await apiFetch('/api/auth/request-password-reset', {
-            method: 'POST',
-            auth: false,
-            body: {
-                email,
-                redirectTo: `${window.location.origin}/admin/login`,
-            },
-        });
+        return await account.createRecovery(email, `${window.location.origin}/admin/login`);
     } catch (error) {
         console.error('Password reset request error:', error);
         throw error;
     }
 };
 
-export const completePasswordReset = async (token, newPassword) => {
+export const completePasswordReset = async (token, newPassword, userId) => {
     try {
-        const result = await apiFetch('/api/auth/reset-password', {
-            method: 'POST',
-            auth: false,
-            body: { token, newPassword },
-        });
-        clearAuthToken();
+        if (!userId) {
+            throw new Error('Recovery link is missing its user id. Please request a new reset email.');
+        }
+        const result = await account.updateRecovery(userId, token, newPassword);
         storeUser(null);
         return result;
     } catch (error) {
@@ -159,11 +160,10 @@ export const getCurrentUser = () => {
 export const logout = async () => {
     if (typeof window === 'undefined') return;
     try {
-        await apiFetch('/api/auth/sign-out', { method: 'POST', body: {} });
+        await account.deleteSession('current');
     } catch (error) {
         // The local session is cleared regardless of the network result.
     }
-    clearAuthToken();
     storeUser(null);
     window.location.href = '/admin/login';
 };

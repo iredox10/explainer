@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { Send, X, Loader2, CheckCircle, Image as ImageIcon, Type, Globe, AlertCircle } from 'lucide-react';
-import { API_URL } from '../../lib/api';
 
 export default function GuestSubmissionPortal() {
     const [step, setStep] = useState(1); // 1: Info, 2: Content, 3: Success
@@ -30,7 +29,7 @@ export default function GuestSubmissionPortal() {
                 heroImage: formData.heroImage.trim() || undefined
             };
 
-            const response = await fetch(`${API_URL}/api/submissions`, {
+            const response = await fetch('/api/submissions', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)

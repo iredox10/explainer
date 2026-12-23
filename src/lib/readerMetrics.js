@@ -1,22 +1,50 @@
-import { apiFetch, unwrapDocuments, withQuery } from './api';
+import {
+    databases,
+    DB_ID,
+    COLLECTIONS,
+    Query,
+    ID,
+    listAllDocuments,
+} from './appwrite';
 
 async function fetchEvents(params = {}) {
-    const payload = await apiFetch(withQuery('/api/admin/analytics/events', params));
-    return unwrapDocuments(payload);
+    const queries = [];
+    if (params.storyId) queries.push(Query.equal('storyId', params.storyId));
+    queries.push(Query.orderDesc('timestamp'));
+
+    let documents = await listAllDocuments(COLLECTIONS.ANALYTICS, queries);
+
+    if (params.days) {
+        const cutoff = Date.now() - Number(params.days) * 24 * 60 * 60 * 1000;
+        documents = documents.filter((doc) => {
+            const stamp = doc.timestamp || doc.$createdAt;
+            if (!stamp) return true;
+            return new Date(stamp).getTime() >= cutoff;
+        });
+    }
+
+    const limit = Number(params.limit || 5000);
+    return documents.slice(0, limit);
 }
 
 export const analyticsService = {
     async trackPageview(data) {
         try {
-            return await apiFetch('/api/analytics/pageview', {
-                method: 'POST',
-                auth: false,
-                body: {
-                    ...data,
-                    timestamp: new Date().toISOString(),
-                    date: new Date().toISOString().split('T')[0],
-                },
-            });
+            const now = new Date();
+            const payload = {
+                storyId: data.storyId || '',
+                visitorId: data.visitorId || 'anonymous',
+                path: data.path || '/',
+                referrer: data.referrer || 'direct',
+                device: data.device || 'desktop',
+                userAgent: data.userAgent || '',
+                eventDate: data.date || now.toISOString().split('T')[0],
+                timestamp: data.timestamp || now.toISOString(),
+            };
+            if (data.timeOnPage !== undefined && data.timeOnPage !== null) {
+                payload.timeOnPage = Math.trunc(Number(data.timeOnPage)) || 0;
+            }
+            return await databases.createDocument(DB_ID, COLLECTIONS.ANALYTICS, ID.unique(), payload);
         } catch (error) {
             console.error('Error tracking pageview:', error);
             return null;
@@ -25,14 +53,14 @@ export const analyticsService = {
 
     async trackScrollDepth(storyId, data) {
         try {
-            return await apiFetch('/api/analytics/scroll', {
-                method: 'POST',
-                auth: false,
-                body: {
-                    storyId,
-                    ...data,
-                    timestamp: new Date().toISOString(),
-                },
+            return await databases.createDocument(DB_ID, COLLECTIONS.SCROLL_DEPTH, ID.unique(), {
+                storyId,
+                visitorId: data.visitorId || 'anonymous',
+                maxDepth: Math.trunc(Number(data.maxDepth)) || 0,
+                currentStep: Math.trunc(Number(data.currentStep)) || 0,
+                totalSteps: Math.trunc(Number(data.totalSteps)) || 0,
+                viewport: data.viewport || '',
+                timestamp: data.timestamp || new Date().toISOString(),
             });
         } catch (error) {
             console.error('Error tracking scroll depth:', error);
@@ -87,7 +115,9 @@ export const analyticsService = {
 
             const byDay = {};
             documents.forEach((doc) => {
-                const day = doc.eventDate || doc.date || doc.timestamp.split('T')[0];
+                const stamp = doc.timestamp || doc.$createdAt || '';
+                const day = doc.eventDate || doc.date || String(stamp).split('T')[0];
+                if (!day) return;
                 byDay[day] = (byDay[day] || 0) + 1;
             });
 
@@ -121,8 +151,11 @@ export const analyticsService = {
 
     async getScrollDepthStats(storyId) {
         try {
-            const payload = await apiFetch(withQuery('/api/admin/analytics/scroll', { storyId, limit: 1000 }));
-            return this.aggregateScrollDepth(unwrapDocuments(payload));
+            const documents = await listAllDocuments(COLLECTIONS.SCROLL_DEPTH, [
+                Query.equal('storyId', storyId),
+                Query.orderDesc('timestamp'),
+            ]);
+            return this.aggregateScrollDepth(documents.slice(0, 1000));
         } catch (error) {
             console.error('Error fetching scroll depth stats:', error);
             return null;
@@ -131,28 +164,28 @@ export const analyticsService = {
 
     aggregateAnalytics(documents) {
         const totalViews = documents.length;
-        const uniqueVisitors = new Set(documents.map(d => d.visitorId)).size;
+        const uniqueVisitors = new Set(documents.map((d) => d.visitorId)).size;
         const avgTimeOnPage = this.calculateAvgTime(documents);
         const byReferrer = this.groupBy(documents, 'referrer');
         const byDevice = this.groupBy(documents, 'device');
-        
+
         return {
             totalViews,
             uniqueVisitors,
             avgTimeOnPage,
             byReferrer,
             byDevice,
-            documents
+            documents,
         };
     },
 
     aggregateDashboardStats(documents) {
         const totalPageviews = documents.length;
-        const uniqueVisitors = new Set(documents.map(d => d.visitorId)).size;
+        const uniqueVisitors = new Set(documents.map((d) => d.visitorId)).size;
         const byStory = this.groupBy(documents, 'storyId');
         const byReferrer = this.groupBy(documents, 'referrer');
         const byPath = this.groupBy(documents, 'path');
-        
+
         return {
             totalPageviews,
             uniqueVisitors,
@@ -164,36 +197,36 @@ export const analyticsService = {
             topPages: Object.entries(byPath)
                 .sort((a, b) => b[1].length - a[1].length)
                 .slice(0, 10)
-                .map(([path, docs]) => ({ path, views: docs.length }))
+                .map(([path, docs]) => ({ path, views: docs.length })),
         };
     },
 
     aggregateScrollDepth(documents) {
         if (documents.length === 0) return null;
-        
+
         const depthBuckets = {
             '0-25': 0,
             '25-50': 0,
             '50-75': 0,
-            '75-100': 0
+            '75-100': 0,
         };
-        
+
         let totalDepth = 0;
-        documents.forEach(doc => {
+        documents.forEach((doc) => {
             const depth = doc.maxDepth || 0;
             totalDepth += depth;
-            
+
             if (depth < 25) depthBuckets['0-25']++;
             else if (depth < 50) depthBuckets['25-50']++;
             else if (depth < 75) depthBuckets['50-75']++;
             else depthBuckets['75-100']++;
         });
-        
+
         return {
             avgDepth: Math.round(totalDepth / documents.length),
             depthBuckets,
             totalReaders: documents.length,
-            completions: depthBuckets['75-100']
+            completions: depthBuckets['75-100'],
         };
     },
 
@@ -207,7 +240,7 @@ export const analyticsService = {
     },
 
     calculateAvgTime(documents) {
-        const times = documents.filter(d => d.timeOnPage).map(d => d.timeOnPage);
+        const times = documents.filter((d) => d.timeOnPage).map((d) => d.timeOnPage);
         if (times.length === 0) return 0;
         return Math.round(times.reduce((a, b) => a + b, 0) / times.length);
     },
@@ -217,14 +250,14 @@ export const analyticsService = {
         try {
             const url = new URL(referrer);
             const hostname = url.hostname.replace('www.', '');
-            
+
             if (hostname.includes('google')) return 'Google';
             if (hostname.includes('twitter') || hostname.includes('t.co') || hostname.includes('x.com')) return 'Twitter/X';
             if (hostname.includes('facebook') || hostname.includes('fb.com')) return 'Facebook';
             if (hostname.includes('linkedin')) return 'LinkedIn';
             if (hostname.includes('reddit')) return 'Reddit';
             return hostname;
-        } catch {
+        } catch (error) {
             return 'Other';
         }
     },
@@ -236,7 +269,7 @@ export const analyticsService = {
             avgTimeOnPage: 0,
             byReferrer: {},
             byDevice: {},
-            documents: []
+            documents: [],
         };
     },
 
@@ -246,24 +279,24 @@ export const analyticsService = {
             uniqueVisitors: 0,
             storiesViewed: 0,
             topReferrers: [],
-            topPages: []
+            topPages: [],
         };
-    }
+    },
 };
 
 export function useAnalytics() {
     const trackPageview = async (data) => {
-        const visitorId = localStorage.getItem('explainer_visitor_id') || 
+        const visitorId = localStorage.getItem('explainer_visitor_id') ||
             'v_' + Math.random().toString(36).substr(2, 9);
         localStorage.setItem('explainer_visitor_id', visitorId);
-        
+
         return analyticsService.trackPageview({
             ...data,
             visitorId,
             referrer: document.referrer || 'direct',
             device: getDeviceType(),
             path: window.location.pathname,
-            userAgent: navigator.userAgent
+            userAgent: navigator.userAgent,
         });
     };
 
@@ -272,7 +305,7 @@ export function useAnalytics() {
         return analyticsService.trackScrollDepth(storyId, {
             visitorId,
             maxDepth,
-            viewport: `${window.innerWidth}x${window.innerHeight}`
+            viewport: `${window.innerWidth}x${window.innerHeight}`,
         });
     };
 

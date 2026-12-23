@@ -19,8 +19,8 @@ All commands should be run using `bun` (preferred) or `npm`.
 ### ✅ Verification & Testing
 There is currently **no automated test framework** (Vitest/Jest) integrated. Agents must verify changes using this workflow:
 1.  **Build Check**: Always run `bun run build` before committing. This verifies SSR compatibility and TypeScript definitions.
-2.  **Schema Validation**: If modifying content structures, check `src/content.config.ts` and run `bun astro check`.
-3.  **Data Integrity**: Use `bun scripts/check-stories.js` to verify Appwrite collection health if modifying data layers.
+2.  **Schema Validation**: If modifying content structures, check `src/lib/story-utils.js` and run `bun astro check`.
+3.  **Data Integrity**: Inspect Appwrite TablesDB tables in the console or with the Node SDK.
 4.  **Manual Verification**: Test UI interactions manually in the browser, especially scroll triggers and map transitions.
 
 ---
@@ -34,11 +34,13 @@ There is currently **no automated test framework** (Vitest/Jest) integrated. Age
     - `ui/`: Reusable, atomic components (Astro and React).
     - `templates/`: Layout-specific story templates (**Standard** vs **Scrolly**).
 - `src/lib/`: Core logic and services.
-    - `appwrite.js`: Client-side Appwrite SDK configuration.
-    - `server-appwrite.js`: Server-side Appwrite (Node SDK) for SSR.
+    - `appwrite.js`: Client-side Appwrite SDK configuration (TablesDB adapter).
+    - `server-appwrite.js`: Server-side Appwrite (Node SDK) for SSR and API routes.
+    - `server-api.js`: API route helpers (JWT auth, role checks, email).
     - `services.js`: Centralized data fetching layer (preferred over direct SDK calls).
 - `src/layouts/`: Global page layouts (e.g., `MainLayout.astro`).
-- `scripts/`: Initialization, migration, and maintenance scripts.
+- `src/pages/api/`: Server API routes (admin users, campaigns, cron, submissions, subscribe).
+- `scripts/`: Appwrite provisioning (`setup-appwrite.js`).
 
 ---
 
@@ -83,12 +85,15 @@ There is currently **no automated test framework** (Vitest/Jest) integrated. Age
 
 ## 🛠️ Maintenance Scripts
 
-The `scripts/` directory contains critical maintenance and setup utilities:
-- `setup-appwrite.js`: Initializes collections and attributes.
-- `check-stories.js`: Validates story document integrity.
-- `seed-articles.js`: Populates database with mock content.
+- `setup-appwrite.js`: Provisions the database, bucket, team, all TablesDB tables, columns, indexes, settings row, and optional first superadmin. Safe to re-run (idempotent).
 
-**Usage**: `bun scripts/<name>.js`. Ensure `.env` is configured.
+**Usage**: `bun scripts/setup-appwrite.js`. Ensure `.env` is configured.
+
+## 🚀 Hosting
+
+- Production runs on **Appwrite Sites** using the `@astrojs/node` standalone adapter (`output: 'server'`, build output `./dist`).
+- Required server env vars: `APPWRITE_ENDPOINT`, `APPWRITE_PROJECT_ID`, `APPWRITE_DATABASE_ID`, `APPWRITE_BUCKET_ID`, `APPWRITE_TEAM_ID`, `APPWRITE_API_KEY`, `FRONTEND_URL`, `CRON_SECRET`, and optionally `RESEND_API_KEY` / `EMAIL_FROM`.
+- Scheduled publishing is triggered by an Appwrite Function cron calling `/api/cron/publish-scheduled` with `Authorization: Bearer <CRON_SECRET>`.
 
 ---
 

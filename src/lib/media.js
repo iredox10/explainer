@@ -1,32 +1,78 @@
-import { apiFetch, mediaUrl, unwrapDocuments, withQuery } from './api';
+import {
+    databases,
+    storage,
+    DB_ID,
+    BUCKET_ID,
+    COLLECTIONS,
+    Query,
+    ID,
+    isNotFound,
+    listAllDocuments,
+    mediaUrl,
+    fileViewUrl,
+} from './appwrite';
+import { normalizeMediaDoc } from './story-utils';
+
+const USER_KEY = 'explainer_admin_user';
+
+function currentUserId() {
+    if (typeof window === 'undefined') return null;
+    try {
+        return JSON.parse(window.localStorage.getItem(USER_KEY) || '{}').id || null;
+    } catch (error) {
+        return null;
+    }
+}
 
 export const mediaService = {
     async uploadMedia(file, metadata = {}) {
-        const form = new FormData();
-        form.append('file', file);
-        if (metadata.filename) form.append('filename', metadata.filename);
-        if (metadata.caption) form.append('caption', metadata.caption);
-        if (metadata.altText) form.append('altText', metadata.altText);
-        if (metadata.tags) form.append('tags', JSON.stringify(metadata.tags));
-        if (metadata.usage) form.append('usage', JSON.stringify(metadata.usage));
-
-        const payload = await apiFetch('/api/admin/media', { method: 'POST', body: form });
+        const uploaded = await storage.createFile(BUCKET_ID, ID.unique(), file);
+        const url = fileViewUrl(uploaded.$id);
+        const record = await databases.createDocument(DB_ID, COLLECTIONS.MEDIA, ID.unique(), {
+            fileId: uploaded.$id,
+            filename: metadata.filename || file.name || 'upload',
+            originalName: file.name || metadata.filename || 'upload',
+            mimeType: file.type || metadata.mimeType || 'application/octet-stream',
+            size: file.size || 0,
+            url,
+            tags: JSON.stringify(metadata.tags || []),
+            usage: JSON.stringify(metadata.usage || []),
+            caption: metadata.caption || '',
+            altText: metadata.altText || '',
+            uploadedBy: currentUserId() || '',
+            uploadedAt: new Date().toISOString(),
+        });
         return {
-            url: mediaUrl(payload.url),
-            fileId: payload.fileId,
-            record: payload.record ?? payload
+            url: mediaUrl(url),
+            fileId: uploaded.$id,
+            record: normalizeMediaDoc(record),
         };
     },
 
     async getMediaLibrary(options = {}) {
         try {
-            const payload = await apiFetch(withQuery('/api/admin/media', {
-                tag: options.tag,
-                type: options.type,
-                search: options.search,
-                limit: options.limit || 100
-            }));
-            return unwrapDocuments(payload).map(item => ({ ...item, url: mediaUrl(item.url) }));
+            const documents = await listAllDocuments(COLLECTIONS.MEDIA, [Query.orderDesc('uploadedAt')]);
+            let items = documents.map(normalizeMediaDoc);
+
+            if (options.tag) {
+                items = items.filter((item) => (item.tags || []).includes(options.tag));
+            }
+            if (options.type) {
+                const type = String(options.type).toLowerCase();
+                items = items.filter((item) => String(item.mimeType || '').toLowerCase().includes(type));
+            }
+            if (options.search) {
+                const needle = String(options.search).toLowerCase();
+                items = items.filter(
+                    (item) =>
+                        String(item.filename || '').toLowerCase().includes(needle) ||
+                        String(item.originalName || '').toLowerCase().includes(needle) ||
+                        String(item.caption || '').toLowerCase().includes(needle),
+                );
+            }
+
+            const limit = options.limit || 100;
+            return items.slice(0, limit).map((item) => ({ ...item, url: mediaUrl(item.url) }));
         } catch (error) {
             console.error('Error fetching media library:', error);
             return [];
@@ -35,30 +81,37 @@ export const mediaService = {
 
     async getMediaById(id) {
         try {
-            const item = await apiFetch(`/api/admin/media/${encodeURIComponent(id)}`);
+            const item = normalizeMediaDoc(await databases.getDocument(DB_ID, COLLECTIONS.MEDIA, id));
             return { ...item, url: mediaUrl(item.url) };
         } catch (error) {
-            console.error('Error fetching media:', error);
+            if (!isNotFound(error)) console.error('Error fetching media:', error);
             return null;
         }
     },
 
     async updateMediaMetadata(id, metadata) {
-        const payload = await apiFetch(`/api/admin/media/${encodeURIComponent(id)}`, {
-            method: 'PATCH',
-            body: {
-                tags: metadata.tags,
-                usage: metadata.usage,
-                caption: metadata.caption,
-                altText: metadata.altText
-            }
-        });
-        return { ...payload, url: mediaUrl(payload.url) };
+        const payload = {};
+        if (metadata.tags !== undefined) payload.tags = JSON.stringify(metadata.tags || []);
+        if (metadata.usage !== undefined) payload.usage = JSON.stringify(metadata.usage || []);
+        if (metadata.caption !== undefined) payload.caption = metadata.caption ?? '';
+        if (metadata.altText !== undefined) payload.altText = metadata.altText ?? '';
+
+        const updated = normalizeMediaDoc(
+            await databases.updateDocument(DB_ID, COLLECTIONS.MEDIA, id, payload),
+        );
+        return { ...updated, url: mediaUrl(updated.url) };
     },
 
-    async deleteMedia(id) {
+    async deleteMedia(id, fileId) {
         try {
-            await apiFetch(`/api/admin/media/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            if (fileId) {
+                try {
+                    await storage.deleteFile(BUCKET_ID, fileId);
+                } catch (error) {
+                    if (!isNotFound(error)) console.warn('Storage delete failed:', error?.message || error);
+                }
+            }
+            await databases.deleteDocument(DB_ID, COLLECTIONS.MEDIA, id);
             return true;
         } catch (error) {
             console.error('Error deleting media:', error);
@@ -84,7 +137,7 @@ export const mediaService = {
     async removeTag(mediaId, tag) {
         try {
             const media = await this.getMediaById(mediaId);
-            const tags = (media.tags || []).filter(t => t !== tag);
+            const tags = (media.tags || []).filter((item) => item !== tag);
             await this.updateMediaMetadata(mediaId, { tags });
             return tags;
         } catch (error) {
@@ -95,9 +148,17 @@ export const mediaService = {
 
     async getPopularTags() {
         try {
-            const payload = await apiFetch('/api/admin/media/tags');
-            const tags = Array.isArray(payload) ? payload : payload?.tags ?? [];
-            return tags.map(({ tag, uses, count }) => ({ tag, count: count ?? uses ?? 0 }));
+            const documents = await listAllDocuments(COLLECTIONS.MEDIA);
+            const counts = new Map();
+            for (const doc of documents) {
+                const item = normalizeMediaDoc(doc);
+                for (const tag of item.tags || []) {
+                    counts.set(tag, (counts.get(tag) || 0) + 1);
+                }
+            }
+            return Array.from(counts.entries())
+                .map(([tag, count]) => ({ tag, count }))
+                .sort((a, b) => b.count - a.count);
         } catch (error) {
             console.error('Error fetching popular tags:', error);
             return [];
@@ -114,7 +175,7 @@ export const mediaService = {
         } catch (error) {
             console.error('Error tracking media usage:', error);
         }
-    }
+    },
 };
 
 export function useImageOptimizer() {
@@ -123,7 +184,7 @@ export function useImageOptimizer() {
             maxWidth = 1920,
             maxHeight = 1080,
             quality = 0.85,
-            format = 'webp'
+            format = 'webp',
         } = options;
 
         return new Promise((resolve, reject) => {
@@ -148,23 +209,23 @@ export function useImageOptimizer() {
                 ctx.drawImage(img, 0, 0, width, height);
 
                 const mimeType = format === 'webp' ? 'image/webp' :
-                                 format === 'jpeg' ? 'image/jpeg' :
-                                 'image/png';
+                    format === 'jpeg' ? 'image/jpeg' :
+                        'image/png';
 
                 canvas.toBlob(
                     (blob) => {
                         const optimizedFile = new File([blob], file.name.replace(/\.[^/.]+$/, `.${format}`), {
-                            type: mimeType
+                            type: mimeType,
                         });
                         resolve({
                             file: optimizedFile,
                             originalSize: file.size,
                             optimizedSize: optimizedFile.size,
-                            dimensions: { width, height }
+                            dimensions: { width, height },
                         });
                     },
                     mimeType,
-                    quality
+                    quality,
                 );
             };
 
@@ -178,7 +239,7 @@ export function useImageOptimizer() {
             maxWidth: size,
             maxHeight: size,
             quality: 0.75,
-            format: 'webp'
+            format: 'webp',
         });
     };
 
@@ -188,7 +249,7 @@ export function useImageOptimizer() {
             { name: 'small', width: 400 },
             { name: 'medium', width: 800 },
             { name: 'large', width: 1200 },
-            { name: 'xlarge', width: 1920 }
+            { name: 'xlarge', width: 1920 },
         ];
 
         const results = {};
@@ -196,7 +257,7 @@ export function useImageOptimizer() {
             results[size.name] = await optimizeImage(file, {
                 maxWidth: size.width,
                 quality: 0.85,
-                format: 'webp'
+                format: 'webp',
             });
         }
         return results;

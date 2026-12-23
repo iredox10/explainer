@@ -17,14 +17,15 @@ export default function LoginPage() {
   const [successMsg, setSuccessMsg] = useState(null);
 
   // URL Params for Invite / Reset
-  const [params, setParams] = useState({ inviteToken: '', resetToken: '' });
+  const [params, setParams] = useState({ inviteToken: '', resetToken: '', resetUserId: '' });
 
   useEffect(() => {
     const p = new URLSearchParams(window.location.search);
     const inviteToken = p.get('inviteToken') || '';
-    const resetToken = p.get('resetToken') || '';
+    const resetToken = p.get('resetToken') || p.get('secret') || '';
+    const resetUserId = p.get('userId') || '';
 
-    setParams({ inviteToken, resetToken });
+    setParams({ inviteToken, resetToken, resetUserId });
 
     if (p.get('error') === 'suspended') {
       setView('suspended');
@@ -76,7 +77,7 @@ export default function LoginPage() {
     setError(null);
     setSuccessMsg(null);
     try {
-      await completePasswordReset(params.resetToken, password);
+      await completePasswordReset(params.resetToken, password, params.resetUserId);
       setSuccessMsg("Password successfully reset! You can now sign in.");
       setView('login');
       window.history.replaceState({}, '', '/admin/login');

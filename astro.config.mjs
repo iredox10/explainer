@@ -1,7 +1,7 @@
 // @ts-check
 import { defineConfig } from 'astro/config';
 import react from '@astrojs/react';
-import netlify from '@astrojs/netlify';
+import node from '@astrojs/node';
 import tailwind from '@astrojs/tailwind';
 import sitemap from '@astrojs/sitemap';
 
@@ -9,12 +9,8 @@ import sitemap from '@astrojs/sitemap';
 export default defineConfig({
     site: 'https://explainer.africa',
     output: 'server',
-    adapter: netlify({
-        imageCDN: process.env.NETLIFY === 'true',
-        devFeatures: {
-            environmentVariables: false,
-            images: false,
-        },
+    adapter: node({
+        mode: 'standalone',
     }),
     integrations: [react(), tailwind(), sitemap()],
     image: {

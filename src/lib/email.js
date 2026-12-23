@@ -1,35 +1,56 @@
-import { apiFetch, unwrapDocuments, withQuery } from './api';
+import {
+    databases,
+    DB_ID,
+    COLLECTIONS,
+    Query,
+    ID,
+    isNotFound,
+    listAllDocuments,
+    authFetch,
+} from './appwrite';
 
 export const emailService = {
     async sendCampaign(campaignData) {
         const { subject, html, text, subscriberIds } = campaignData;
 
-        const campaign = await apiFetch('/api/admin/campaigns', {
-            method: 'POST',
-            body: {
-                subject,
-                html,
-                text,
-                subscriberIds,
-                send: true
-            }
+        const campaign = await databases.createDocument(DB_ID, COLLECTIONS.CAMPAIGNS, ID.unique(), {
+            subject,
+            html: html || '',
+            text: text || '',
+            status: 'sending',
+            totalRecipients: Array.isArray(subscriberIds) ? subscriberIds.length : 0,
+            sentCount: 0,
+            failedCount: 0,
+            openCount: 0,
+            clickCount: 0,
         });
 
+        const response = await authFetch('/api/campaigns/send', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ campaignId: campaign.$id, subscriberIds }),
+        });
+        const payload = await response.json().catch(() => null);
+        if (!response.ok) {
+            throw new Error(payload?.message || payload?.error || `Campaign send failed (${response.status})`);
+        }
+
+        const updated = payload?.campaign || payload || campaign;
         return {
             success: true,
-            campaign,
+            campaign: updated,
             results: {
-                success: campaign.sentCount || 0,
-                failed: campaign.failedCount || 0,
-                errors: []
-            }
+                success: updated.sentCount || 0,
+                failed: updated.failedCount || 0,
+                errors: [],
+            },
         };
     },
 
     async getCampaigns() {
         try {
-            const payload = await apiFetch(withQuery('/api/admin/campaigns', { limit: 50 }));
-            return unwrapDocuments(payload);
+            const documents = await listAllDocuments(COLLECTIONS.CAMPAIGNS, [Query.orderDesc('$createdAt')]);
+            return documents.slice(0, 50);
         } catch (error) {
             console.error('Error fetching campaigns:', error);
             return [];
@@ -38,7 +59,7 @@ export const emailService = {
 
     async getCampaignStats(campaignId) {
         try {
-            const campaign = await apiFetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}`);
+            const campaign = await databases.getDocument(DB_ID, COLLECTIONS.CAMPAIGNS, campaignId);
             return {
                 totalRecipients: campaign.totalRecipients || 0,
                 sentCount: campaign.sentCount || 0,
@@ -46,17 +67,19 @@ export const emailService = {
                 openCount: campaign.openCount || 0,
                 clickCount: campaign.clickCount || 0,
                 openRate: campaign.sentCount > 0 ? (campaign.openCount / campaign.sentCount) * 100 : 0,
-                clickRate: campaign.sentCount > 0 ? (campaign.clickCount / campaign.sentCount) * 100 : 0
+                clickRate: campaign.sentCount > 0 ? (campaign.clickCount / campaign.sentCount) * 100 : 0,
             };
         } catch (error) {
-            console.error('Error fetching campaign stats:', error);
+            if (!isNotFound(error)) console.error('Error fetching campaign stats:', error);
             return null;
         }
     },
 
     async trackOpen(campaignId) {
         try {
-            await apiFetch(`/api/campaigns/${encodeURIComponent(campaignId)}/open.gif`, { auth: false });
+            await fetch(`/api/campaigns/${encodeURIComponent(campaignId)}/open.gif`, {
+                credentials: 'omit',
+            });
         } catch (error) {
             console.error('Error tracking open:', error);
         }
@@ -64,11 +87,14 @@ export const emailService = {
 
     async trackClick(campaignId, url) {
         try {
-            await apiFetch(withQuery(`/api/campaigns/${encodeURIComponent(campaignId)}/click`, { url }), { auth: false });
+            await fetch(
+                `/api/campaigns/${encodeURIComponent(campaignId)}/click?url=${encodeURIComponent(url)}`,
+                { credentials: 'omit' },
+            );
         } catch (error) {
             console.error('Error tracking click:', error);
         }
-    }
+    },
 };
 
 export const emailTemplates = {

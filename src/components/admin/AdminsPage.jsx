@@ -11,6 +11,8 @@ export default function AdminsPage() {
   const [categories, setCategories] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [roleModal, setRoleModal] = useState(null);
+  const [savingRole, setSavingRole] = useState(false);
   const [newUser, setNewUser] = useState({ name: "", email: "", role: "staff_writer", assignedCategories: [] });
 
   useEffect(() => {
@@ -66,11 +68,36 @@ export default function AdminsPage() {
   const handleCancelInvite = async (membershipId) => {
     if (confirm("Revoke this invitation? The user will no longer be able to join.")) {
       try {
-        await teamService.removeMember(membershipId);
+        await teamService.removeMember(membershipId, 'invite');
         setInvitations(prev => prev.filter(i => i.$id !== membershipId));
       } catch (e) {
         alert("Failed to revoke invitation: " + e.message);
       }
+    }
+  };
+
+  const handleRemoveMember = async (profile) => {
+    if (!confirm(`Permanently remove ${profile.name}? Their account, sessions, and newsroom access will be deleted.`)) return;
+    try {
+      await teamService.removeMember(profile.$id, 'profile');
+      setProfiles(prev => prev.filter(p => p.$id !== profile.$id));
+    } catch (e) {
+      alert("Failed to remove member: " + e.message);
+    }
+  };
+
+  const handleUpdateRole = async (e) => {
+    e.preventDefault();
+    if (!roleModal) return;
+    setSavingRole(true);
+    try {
+      const updated = await teamService.updateMemberRole(roleModal.profile.$id, roleModal.role);
+      setProfiles(prev => prev.map(p => p.$id === roleModal.profile.$id ? { ...p, role: updated.role || roleModal.role } : p));
+      setRoleModal(null);
+    } catch (e) {
+      alert("Failed to update role: " + e.message);
+    } finally {
+      setSavingRole(false);
     }
   };
 
@@ -182,9 +209,24 @@ export default function AdminsPage() {
                             {profile.status === 'active' ? <UserX className="w-5 h-5" /> : <UserCheck className="w-5 h-5" />}
                           </button>
                         )}
-                        <button className="p-2 text-gray-400 hover:text-black hover:bg-gray-50 rounded-lg">
-                          <Settings className="w-5 h-5" />
-                        </button>
+                        {profile.email !== user.email && (
+                          <>
+                            <button
+                              onClick={() => setRoleModal({ profile, role: profile.role })}
+                              className="p-2 text-gray-400 hover:text-black hover:bg-gray-50 rounded-lg"
+                              title="Change Role"
+                            >
+                              <Settings className="w-5 h-5" />
+                            </button>
+                            <button
+                              onClick={() => handleRemoveMember(profile)}
+                              className="p-2 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg"
+                              title="Remove Member"
+                            >
+                              <Trash2 className="w-5 h-5" />
+                            </button>
+                          </>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -365,6 +407,54 @@ export default function AdminsPage() {
                   >
                     {isLoading ? <Loader2 className="animate-spin w-4 h-4" /> : <Mail className="w-5 h-5" />}
                     Send Invitation
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* Change Role Modal */}
+        {roleModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-md p-4 animate-in fade-in duration-300">
+            <div className="bg-white rounded-3xl shadow-2xl w-full max-w-md overflow-hidden animate-in zoom-in duration-200 border border-white/20">
+              <div className="px-8 py-6 border-b border-gray-50 flex justify-between items-center bg-gray-50/50">
+                <div>
+                  <h3 className="font-black text-xl uppercase tracking-tighter text-gray-900">Change Role</h3>
+                  <p className="text-[11px] text-gray-400 font-medium mt-0.5">{roleModal.profile.name} · {roleModal.profile.email}</p>
+                </div>
+                <button onClick={() => setRoleModal(null)} className="text-gray-400 hover:text-red-500 transition-colors">
+                  <X className="w-6 h-6" />
+                </button>
+              </div>
+              <form onSubmit={handleUpdateRole} className="p-8 space-y-6">
+                <div className="space-y-1">
+                  <label className="text-[10px] font-black uppercase tracking-widest text-gray-400 ml-1">Newsroom Role</label>
+                  <select
+                    className="w-full px-4 py-4 bg-gray-50 border-2 border-transparent focus:border-[#008751] focus:bg-white rounded-2xl text-sm font-black uppercase tracking-widest outline-none transition-all appearance-none"
+                    value={roleModal.role}
+                    onChange={e => setRoleModal(prev => ({ ...prev, role: e.target.value }))}
+                  >
+                    <option value="staff_writer">Staff Writer</option>
+                    <option value="editor">Section Editor</option>
+                    <option value="superadmin">Super Admin</option>
+                  </select>
+                </div>
+                <div className="pt-2 flex gap-4">
+                  <button
+                    type="button"
+                    onClick={() => setRoleModal(null)}
+                    className="flex-1 bg-gray-50 hover:bg-gray-100 text-gray-500 py-4 rounded-2xl text-xs font-black uppercase tracking-widest transition-all"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingRole}
+                    className="flex-1 bg-[#008751] hover:bg-black text-white py-4 rounded-2xl text-xs font-black uppercase tracking-widest transition-all shadow-xl flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    {savingRole ? <Loader2 className="animate-spin w-4 h-4" /> : null}
+                    Save Role
                   </button>
                 </div>
               </form>

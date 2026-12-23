@@ -1,54 +1,139 @@
-import { apiFetch, mediaUrl, unwrapDocuments, withQuery } from './api';
+import {
+    account,
+    databases,
+    storage,
+    DB_ID,
+    COLLECTIONS,
+    SETTINGS_DOCUMENT_ID,
+    Query,
+    ID,
+    isNotFound,
+    listAllDocuments,
+    authFetch,
+} from './appwrite';
+import {
+    normalizeStoryDoc,
+    buildStoryAttributes,
+    slugify,
+    uniqueSuffix,
+    parseJSON,
+    normalizeProfileDoc,
+    normalizeInviteDoc,
+    toJSONString,
+} from './story-utils';
+import { mediaService } from './media';
+
 export { analyticsService, useAnalytics } from './readerMetrics';
 export { mediaService, useImageOptimizer } from './media';
 export { emailService, emailTemplates } from './email';
 export { commentService, assignmentService, notificationService, activityService, activityTypes } from './collaboration';
 export { seoService, useSeoChecklist } from './seo';
 
-const PAGE_SIZE = 200;
+const LOCK_TTL_MS = 15 * 60 * 1000;
+const USER_KEY = 'explainer_admin_user';
+
+function currentUser() {
+    if (typeof window === 'undefined') return {};
+    try {
+        return JSON.parse(window.localStorage.getItem(USER_KEY) || '{}');
+    } catch (error) {
+        return {};
+    }
+}
 
 function assertActiveUser() {
-    const currentUser = JSON.parse(localStorage.getItem('explainer_admin_user') || '{}');
-    if (currentUser.status === 'suspended') {
+    const user = currentUser();
+    if (user.status === 'suspended') {
         throw new Error('Access Revoked: Your account is suspended and cannot perform this action.');
     }
 }
 
-async function fetchAll(path, params = {}) {
-    const documents = [];
-    let offset = 0;
-    let total = Infinity;
-
-    while (offset < total) {
-        const payload = await apiFetch(withQuery(path, { ...params, limit: PAGE_SIZE, offset }));
-        const page = unwrapDocuments(payload);
-        documents.push(...page);
-        total = Number(payload?.total ?? documents.length);
-        if (page.length === 0) break;
-        offset += page.length;
-    }
-
-    return documents;
+async function countDocuments(collectionId, queries = []) {
+    const response = await databases.listDocuments(DB_ID, collectionId, [...queries, Query.limit(1)]);
+    return Number(response.total ?? 0);
 }
 
-function sanitizeStory(data) {
-    const sanitized = { ...data };
-    if (!sanitized.heroImage) delete sanitized.heroImage;
-    if (!sanitized.videoUrl) delete sanitized.videoUrl;
-    return sanitized;
+function sanitizeStoryAttributes(attrs) {
+    const datetimeKeys = new Set(['publishedAt', 'scheduledAt', 'locked_at']);
+    const numericKeys = new Set(['seriesPart']);
+    const booleanKeys = new Set(['isFeatured']);
+    const clean = { ...attrs };
+    for (const [key, value] of Object.entries(clean)) {
+        if (value === undefined) {
+            delete clean[key];
+            continue;
+        }
+        if (datetimeKeys.has(key) || numericKeys.has(key) || booleanKeys.has(key)) continue;
+        if (value === null) clean[key] = '';
+    }
+    return clean;
+}
+
+async function uniqueStorySlug(base, excludeId) {
+    let candidate = slugify(base, 'story');
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+        const response = await databases.listDocuments(DB_ID, COLLECTIONS.STORIES, [
+            Query.equal('slug', candidate),
+            Query.limit(1),
+        ]);
+        const existing = response.documents?.[0];
+        if (!existing || existing.$id === excludeId) return candidate;
+        candidate = `${slugify(base, 'story')}-${uniqueSuffix()}`;
+    }
+    return candidate;
+}
+
+async function ensureCategory(category) {
+    if (!category || typeof category !== 'string' || !category.trim()) return;
+    try {
+        const slug = slugify(category, 'category');
+        const response = await databases.listDocuments(DB_ID, COLLECTIONS.CATEGORIES, [
+            Query.equal('slug', slug),
+            Query.limit(1),
+        ]);
+        if (response.documents?.length) return;
+        await databases.createDocument(DB_ID, COLLECTIONS.CATEGORIES, ID.unique(), {
+            name: category.trim(),
+            slug,
+            description: '',
+            color: '#FAFF00',
+        });
+    } catch (error) {
+        console.warn('Could not sync category record:', error?.message || error);
+    }
+}
+
+async function ensureAuthor(author) {
+    if (!author || typeof author !== 'string' || !author.trim()) return;
+    try {
+        const slug = slugify(author, 'author');
+        const response = await databases.listDocuments(DB_ID, COLLECTIONS.AUTHORS, [
+            Query.equal('slug', slug),
+            Query.limit(1),
+        ]);
+        if (response.documents?.length) return;
+        await databases.createDocument(DB_ID, COLLECTIONS.AUTHORS, ID.unique(), {
+            name: author.trim(),
+            slug,
+            role: 'Contributor',
+            email: '',
+            bio: '',
+        });
+    } catch (error) {
+        console.warn('Could not sync author record:', error?.message || error);
+    }
 }
 
 export const storyService = {
     async uploadImage(file) {
-        const form = new FormData();
-        form.append('file', file);
-        const payload = await apiFetch('/api/admin/media', { method: 'POST', body: form });
-        return mediaUrl(payload.url);
+        const uploaded = await mediaService.uploadMedia(file);
+        return uploaded.url;
     },
 
     async getAllStories() {
         try {
-            return await fetchAll('/api/admin/stories', { sort: '-createdAt' });
+            const documents = await listAllDocuments(COLLECTIONS.STORIES, [Query.orderDesc('$createdAt')]);
+            return documents.map(normalizeStoryDoc);
         } catch (error) {
             console.error('Error fetching all stories:', error);
             return [];
@@ -57,8 +142,17 @@ export const storyService = {
 
     async getPublishedStories() {
         try {
-            const payload = await apiFetch(withQuery('/api/stories', { limit: PAGE_SIZE, sort: '-publishedAt' }), { auth: false });
-            return unwrapDocuments(payload);
+            const documents = await listAllDocuments(COLLECTIONS.STORIES, [
+                Query.equal('status', 'Published'),
+                Query.orderDesc('publishedAt'),
+            ]);
+            const now = Date.now();
+            return documents
+                .filter((doc) => {
+                    if (!doc.publishedAt) return true;
+                    return new Date(doc.publishedAt).getTime() <= now;
+                })
+                .map(normalizeStoryDoc);
         } catch (error) {
             console.error('Error fetching published stories:', error);
             return [];
@@ -67,18 +161,27 @@ export const storyService = {
 
     async getStoryBySlug(slug) {
         try {
-            return await apiFetch(`/api/stories/${encodeURIComponent(slug)}`, { auth: false });
+            const response = await databases.listDocuments(DB_ID, COLLECTIONS.STORIES, [
+                Query.equal('slug', slug),
+                Query.limit(1),
+            ]);
+            const doc = response.documents?.[0];
+            if (!doc) return null;
+            if (doc.status !== 'Published') return null;
+            if (doc.publishedAt && new Date(doc.publishedAt).getTime() > Date.now()) return null;
+            return normalizeStoryDoc(doc);
         } catch (error) {
-            if (error.status !== 404) console.error('Error fetching story by slug:', error);
+            console.error('Error fetching story by slug:', error);
             return null;
         }
     },
 
     async getStoryById(id) {
         try {
-            return await apiFetch(`/api/admin/stories/${encodeURIComponent(id)}`);
+            const doc = await databases.getDocument(DB_ID, COLLECTIONS.STORIES, id);
+            return normalizeStoryDoc(doc);
         } catch (error) {
-            if (error.status !== 404) console.error('Error fetching story:', error);
+            if (!isNotFound(error)) console.error('Error fetching story:', error);
             return null;
         }
     },
@@ -86,7 +189,20 @@ export const storyService = {
     async lockStory(id) {
         assertActiveUser();
         try {
-            return await apiFetch(`/api/admin/stories/${encodeURIComponent(id)}/lock`, { method: 'POST' });
+            const user = currentUser();
+            const doc = await databases.getDocument(DB_ID, COLLECTIONS.STORIES, id);
+            const lockedAt = doc.locked_at ? new Date(doc.locked_at).getTime() : 0;
+            const isStale = !lockedAt || Date.now() - lockedAt > LOCK_TTL_MS;
+            if (doc.locked_by && doc.locked_by !== user.id && !isStale) {
+                const error = new Error('This story is currently being edited by another team member.');
+                error.status = 409;
+                throw error;
+            }
+            const updated = await databases.updateDocument(DB_ID, COLLECTIONS.STORIES, id, {
+                locked_by: user.id || null,
+                locked_at: new Date().toISOString(),
+            });
+            return normalizeStoryDoc(updated);
         } catch (error) {
             console.error('Error locking story:', error);
             throw error;
@@ -96,7 +212,11 @@ export const storyService = {
     async unlockStory(id) {
         assertActiveUser();
         try {
-            return await apiFetch(`/api/admin/stories/${encodeURIComponent(id)}/unlock`, { method: 'POST' });
+            const updated = await databases.updateDocument(DB_ID, COLLECTIONS.STORIES, id, {
+                locked_by: null,
+                locked_at: null,
+            });
+            return normalizeStoryDoc(updated);
         } catch (error) {
             console.error('Error unlocking story:', error);
             throw error;
@@ -107,11 +227,33 @@ export const storyService = {
         assertActiveUser();
 
         try {
-            const finalData = sanitizeStory(data);
-            if (id === 'new-story' || !id) {
-                return await apiFetch('/api/admin/stories', { method: 'POST', body: finalData });
+            const isNew = id === 'new-story' || !id;
+            const attrs = sanitizeStoryAttributes(buildStoryAttributes(data));
+
+            if (isNew) {
+                if (!attrs.headline) throw new Error('headline is required');
+                attrs.slug = await uniqueStorySlug(attrs.slug || attrs.headline);
+                attrs.status = attrs.status || 'Draft';
+                attrs.workflow_status = attrs.workflow_status || 'draft';
+                attrs.layout = attrs.layout || 'standard';
+                if ((attrs.status === 'Published' || attrs.workflow_status === 'published') && !attrs.publishedAt) {
+                    attrs.publishedAt = new Date().toISOString();
+                }
+                const doc = await databases.createDocument(DB_ID, COLLECTIONS.STORIES, ID.unique(), attrs);
+                await Promise.all([ensureCategory(attrs.category), ensureAuthor(attrs.author)]);
+                return normalizeStoryDoc(doc);
             }
-            return await apiFetch(`/api/admin/stories/${encodeURIComponent(id)}`, { method: 'PATCH', body: finalData });
+
+            if ((attrs.status === 'Published' || attrs.workflow_status === 'published') && !attrs.publishedAt) {
+                attrs.publishedAt = new Date().toISOString();
+            }
+            if (attrs.workflow_status === 'published' && attrs.status === undefined) {
+                attrs.status = 'Published';
+            }
+
+            const doc = await databases.updateDocument(DB_ID, COLLECTIONS.STORIES, id, attrs);
+            await Promise.all([ensureCategory(attrs.category), ensureAuthor(attrs.author)]);
+            return normalizeStoryDoc(doc);
         } catch (error) {
             console.error('Error saving story:', error);
             throw error;
@@ -120,9 +262,8 @@ export const storyService = {
 
     async deleteStory(id) {
         assertActiveUser();
-
         try {
-            await apiFetch(`/api/admin/stories/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            await databases.deleteDocument(DB_ID, COLLECTIONS.STORIES, id);
             return true;
         } catch (error) {
             console.error('Error deleting story:', error);
@@ -132,8 +273,16 @@ export const storyService = {
 
     async searchAllStories(queryText) {
         try {
-            const payload = await apiFetch(withQuery('/api/admin/stories', { q: queryText, limit: 10 }));
-            return unwrapDocuments(payload);
+            const documents = await listAllDocuments(COLLECTIONS.STORIES, [Query.orderDesc('$createdAt')]);
+            const needle = String(queryText || '').toLowerCase();
+            return documents
+                .filter(
+                    (doc) =>
+                        (doc.headline || '').toLowerCase().includes(needle) ||
+                        (doc.subhead || '').toLowerCase().includes(needle),
+                )
+                .slice(0, 10)
+                .map(normalizeStoryDoc);
         } catch (error) {
             console.error('Error searching all stories:', error);
             return [];
@@ -142,8 +291,19 @@ export const storyService = {
 
     async searchStories(queryText) {
         try {
-            const payload = await apiFetch(withQuery('/api/stories', { q: queryText, limit: 5 }), { auth: false });
-            return unwrapDocuments(payload);
+            const documents = await listAllDocuments(COLLECTIONS.STORIES, [
+                Query.equal('status', 'Published'),
+                Query.orderDesc('publishedAt'),
+            ]);
+            const needle = String(queryText || '').toLowerCase();
+            return documents
+                .filter(
+                    (doc) =>
+                        (doc.headline || '').toLowerCase().includes(needle) ||
+                        (doc.subhead || '').toLowerCase().includes(needle),
+                )
+                .slice(0, 5)
+                .map(normalizeStoryDoc);
         } catch (error) {
             console.error('Error searching stories:', error);
             return [];
@@ -167,8 +327,7 @@ export const storyService = {
 export const categoryService = {
     async getCategoriesCount() {
         try {
-            const payload = await apiFetch('/api/categories', { auth: false });
-            return Number(payload?.total ?? unwrapDocuments(payload).length);
+            return await countDocuments(COLLECTIONS.CATEGORIES);
         } catch (error) {
             console.error('Error fetching category count:', error);
             return 0;
@@ -177,8 +336,7 @@ export const categoryService = {
 
     async getCategories() {
         try {
-            const payload = await apiFetch('/api/categories', { auth: false });
-            return unwrapDocuments(payload);
+            return await listAllDocuments(COLLECTIONS.CATEGORIES, [Query.orderAsc('name')]);
         } catch (error) {
             console.error('Error fetching categories:', error);
             return [];
@@ -187,10 +345,16 @@ export const categoryService = {
 
     async saveCategory(id, data) {
         try {
+            const payload = {
+                name: data.name,
+                slug: data.slug || slugify(data.name, 'category'),
+                description: data.description ?? '',
+                color: data.color || '#000000',
+            };
             if (!id) {
-                return await apiFetch('/api/admin/categories', { method: 'POST', body: data });
+                return await databases.createDocument(DB_ID, COLLECTIONS.CATEGORIES, ID.unique(), payload);
             }
-            return await apiFetch(`/api/admin/categories/${encodeURIComponent(id)}`, { method: 'PATCH', body: data });
+            return await databases.updateDocument(DB_ID, COLLECTIONS.CATEGORIES, id, payload);
         } catch (error) {
             console.error('Error saving category:', error);
             throw error;
@@ -199,7 +363,7 @@ export const categoryService = {
 
     async deleteCategory(id) {
         try {
-            await apiFetch(`/api/admin/categories/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            await databases.deleteDocument(DB_ID, COLLECTIONS.CATEGORIES, id);
             return true;
         } catch (error) {
             console.error('Error deleting category:', error);
@@ -211,8 +375,7 @@ export const categoryService = {
 export const authorService = {
     async getAuthorsCount() {
         try {
-            const payload = await apiFetch('/api/authors', { auth: false });
-            return Number(payload?.total ?? unwrapDocuments(payload).length);
+            return await countDocuments(COLLECTIONS.AUTHORS);
         } catch (error) {
             console.error('Error fetching author count:', error);
             return 0;
@@ -221,8 +384,7 @@ export const authorService = {
 
     async getAuthors() {
         try {
-            const payload = await apiFetch('/api/authors', { auth: false });
-            return unwrapDocuments(payload);
+            return await listAllDocuments(COLLECTIONS.AUTHORS, [Query.orderAsc('name')]);
         } catch (error) {
             console.error('Error fetching authors:', error);
             return [];
@@ -231,13 +393,18 @@ export const authorService = {
 
     async saveAuthor(id, data) {
         try {
-            const sanitizedData = { ...data };
-            if (!sanitizedData.imageUrl) delete sanitizedData.imageUrl;
-
+            const payload = {
+                name: data.name,
+                role: data.role ?? '',
+                email: data.email ?? '',
+                bio: data.bio ?? '',
+                slug: data.slug || slugify(data.name, 'author'),
+            };
+            if (data.imageUrl) payload.imageUrl = data.imageUrl;
             if (!id) {
-                return await apiFetch('/api/admin/authors', { method: 'POST', body: sanitizedData });
+                return await databases.createDocument(DB_ID, COLLECTIONS.AUTHORS, ID.unique(), payload);
             }
-            return await apiFetch(`/api/admin/authors/${encodeURIComponent(id)}`, { method: 'PATCH', body: sanitizedData });
+            return await databases.updateDocument(DB_ID, COLLECTIONS.AUTHORS, id, payload);
         } catch (error) {
             console.error('Error saving author:', error);
             throw error;
@@ -246,7 +413,7 @@ export const authorService = {
 
     async deleteAuthor(id) {
         try {
-            await apiFetch(`/api/admin/authors/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            await databases.deleteDocument(DB_ID, COLLECTIONS.AUTHORS, id);
             return true;
         } catch (error) {
             console.error('Error deleting author:', error);
@@ -255,11 +422,51 @@ export const authorService = {
     },
 };
 
+function membershipFromProfile(profile) {
+    const normalized = normalizeProfileDoc(profile);
+    const categories = normalized.categories || [];
+    return {
+        ...normalized,
+        userId: normalized.userId,
+        userName: normalized.name,
+        userEmail: normalized.email,
+        roles: [normalized.role, ...categories.map((category) => `s_${category}`)],
+        status: normalized.status,
+        kind: 'member',
+    };
+}
+
+function membershipFromInvite(invite) {
+    const normalized = normalizeInviteDoc(invite);
+    const categories = normalized.categories || [];
+    return {
+        ...normalized,
+        userId: null,
+        userName: normalized.name,
+        userEmail: normalized.email,
+        roles: [normalized.role, ...categories.map((category) => `s_${category}`)],
+        status: 'invited',
+        kind: 'invite',
+    };
+}
+
 export const teamService = {
     async getTeamMembers() {
         try {
-            const payload = await apiFetch('/api/admin/users/team');
-            return payload?.memberships ?? [];
+            const [profiles, invites] = await Promise.all([
+                listAllDocuments(COLLECTIONS.PROFILES, [Query.orderAsc('name')]),
+                listAllDocuments(COLLECTIONS.INVITES),
+            ]);
+            const now = Date.now();
+            const members = profiles.map(membershipFromProfile);
+            const pendingInvites = invites
+                .filter((invite) => {
+                    if (invite.acceptedAt) return false;
+                    if (!invite.expiresAt) return true;
+                    return new Date(invite.expiresAt).getTime() > now;
+                })
+                .map(membershipFromInvite);
+            return [...members, ...pendingInvites];
         } catch (error) {
             console.error('Error fetching team members:', error);
             return [];
@@ -268,28 +475,55 @@ export const teamService = {
 
     async inviteMember(email, name, role, categories = []) {
         try {
-            return await apiFetch('/api/admin/users/invite', {
+            const response = await authFetch('/api/admin/users/invite', {
                 method: 'POST',
-                body: { email, name, role, categories },
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ email, name, role, categories }),
             });
+            const payload = await response.json().catch(() => null);
+            if (!response.ok) {
+                throw new Error(payload?.message || payload?.error || `Invite failed (${response.status})`);
+            }
+            return payload;
         } catch (error) {
             console.error('Error inviting member:', error);
             throw error;
         }
     },
 
-    async removeMember(membershipId) {
+    async removeMember(membershipId, kind = 'profile') {
         try {
-            try {
-                await apiFetch(`/api/admin/users/${encodeURIComponent(membershipId)}`, { method: 'DELETE' });
-            } catch (error) {
-                if (error.status !== 404) throw error;
-                await apiFetch(`/api/admin/users/invites/${encodeURIComponent(membershipId)}`, { method: 'DELETE' });
+            const response = await authFetch('/api/admin/users/remove', {
+                method: 'DELETE',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id: membershipId, kind }),
+            });
+            const payload = await response.json().catch(() => null);
+            if (!response.ok) {
+                throw new Error(payload?.message || payload?.error || `Remove failed (${response.status})`);
             }
             return true;
         } catch (error) {
             console.error('Error removing member:', error);
-            return false;
+            throw error;
+        }
+    },
+
+    async updateMemberRole(profileId, role) {
+        try {
+            const response = await authFetch('/api/admin/users/role', {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ profileId, role }),
+            });
+            const payload = await response.json().catch(() => null);
+            if (!response.ok) {
+                throw new Error(payload?.message || payload?.error || `Role update failed (${response.status})`);
+            }
+            return payload;
+        } catch (error) {
+            console.error('Error updating member role:', error);
+            throw error;
         }
     },
 };
@@ -297,7 +531,8 @@ export const teamService = {
 export const adminService = {
     async getProfiles() {
         try {
-            return await fetchAll('/api/admin/users');
+            const profiles = await listAllDocuments(COLLECTIONS.PROFILES, [Query.orderAsc('name')]);
+            return profiles.map(normalizeProfileDoc);
         } catch (error) {
             console.error('Error fetching profiles:', error);
             return [];
@@ -306,10 +541,19 @@ export const adminService = {
 
     async updateProfileStatus(id, status) {
         try {
-            return await apiFetch(`/api/admin/users/${encodeURIComponent(id)}/status`, {
-                method: 'PATCH',
-                body: { status },
-            });
+            try {
+                const response = await authFetch('/api/admin/users/status', {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ profileId: id, status }),
+                });
+                if (response.ok) {
+                    return await response.json();
+                }
+            } catch (error) {
+                console.warn('Status API unavailable, updating profile directly:', error?.message || error);
+            }
+            return await databases.updateDocument(DB_ID, COLLECTIONS.PROFILES, id, { status });
         } catch (error) {
             console.error('Error updating profile status:', error);
             throw error;
@@ -318,16 +562,39 @@ export const adminService = {
 
     async getSettings() {
         try {
-            return await apiFetch('/api/admin/settings');
+            return await databases.getDocument(DB_ID, COLLECTIONS.CONFIGS, SETTINGS_DOCUMENT_ID);
         } catch (error) {
-            console.error('Error fetching config:', error);
-            return null;
+            if (!isNotFound(error)) console.error('Error fetching config:', error);
+            return {
+                $id: SETTINGS_DOCUMENT_ID,
+                site_name: 'Explainer',
+                maintenance_mode: false,
+                breaking_news_active: false,
+                breaking_news_text: '',
+            };
         }
     },
 
     async updateSettings(id, data) {
         try {
-            return await apiFetch('/api/admin/settings', { method: 'PATCH', body: data });
+            const payload = {
+                site_name: data.site_name ?? '',
+                maintenance_mode: data.maintenance_mode === true,
+                breaking_news_active: data.breaking_news_active === true,
+                breaking_news_text: data.breaking_news_text ?? '',
+            };
+            const documentId = id || SETTINGS_DOCUMENT_ID;
+            try {
+                return await databases.updateDocument(DB_ID, COLLECTIONS.CONFIGS, documentId, payload);
+            } catch (error) {
+                if (!isNotFound(error)) throw error;
+                return await databases.createDocument(
+                    DB_ID,
+                    COLLECTIONS.CONFIGS,
+                    SETTINGS_DOCUMENT_ID,
+                    payload,
+                );
+            }
         } catch (error) {
             console.error('Error updating config:', error);
             throw error;
@@ -338,8 +605,8 @@ export const adminService = {
 export const logService = {
     async getSystemLogs() {
         try {
-            const payload = await apiFetch('/api/admin/logs?limit=100');
-            return payload?.logs ?? [];
+            const response = await account.listLogs();
+            return response.logs || [];
         } catch (error) {
             console.error('Error fetching system logs:', error);
             return [];
@@ -350,10 +617,13 @@ export const logService = {
 export const newsletterService = {
     async getSubscribers(limit = 500) {
         try {
-            const payload = await apiFetch(withQuery('/api/admin/subscribers', { limit }));
+            const response = await databases.listDocuments(DB_ID, COLLECTIONS.SUBSCRIBERS, [
+                Query.orderDesc('subscribedAt'),
+                Query.limit(Math.min(limit, 100)),
+            ]);
             return {
-                documents: unwrapDocuments(payload),
-                total: Number(payload?.total ?? 0),
+                documents: response.documents || [],
+                total: Number(response.total ?? 0),
             };
         } catch (error) {
             console.error('Error fetching subscribers:', error);
@@ -363,7 +633,7 @@ export const newsletterService = {
 
     async deleteSubscriber(id) {
         try {
-            await apiFetch(`/api/admin/subscribers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            await databases.deleteDocument(DB_ID, COLLECTIONS.SUBSCRIBERS, id);
             return true;
         } catch (error) {
             console.error('Error deleting subscriber:', error);
@@ -373,8 +643,7 @@ export const newsletterService = {
 
     async getSubscribersCount() {
         try {
-            const payload = await apiFetch('/api/admin/subscribers?limit=1');
-            return Number(payload?.total ?? 0);
+            return await countDocuments(COLLECTIONS.SUBSCRIBERS);
         } catch (error) {
             console.error('Error fetching subscriber count:', error);
             return 0;
@@ -383,10 +652,10 @@ export const newsletterService = {
 
     async subscribe(email) {
         try {
-            return await apiFetch('/api/subscribers', {
-                method: 'POST',
-                auth: false,
-                body: { email },
+            return await databases.createDocument(DB_ID, COLLECTIONS.SUBSCRIBERS, ID.unique(), {
+                email: email.trim().toLowerCase(),
+                status: 'active',
+                subscribedAt: new Date().toISOString(),
             });
         } catch (error) {
             console.error('Newsletter subscription error:', error);
@@ -394,3 +663,5 @@ export const newsletterService = {
         }
     },
 };
+
+export { parseJSON, toJSONString };
